@@ -1,17 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import asyncio
+import base64
 import json
 import logging
 import os
 from enum import StrEnum
+from pathlib import Path
 from threading import get_ident
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from unit.mocks import MockPromptTarget
+from openai.types.chat import ChatCompletion
+from PIL import Image
+from unit.mocks import MockPromptTarget, openai_chat_response_json_dict, store_message_async
 
-from pyrit.prompt_target import LiteLLMDecisionTarget, OpenAIChatTarget
+from pyrit.memory import MemoryInterface
+from pyrit.models import MatchesObjective, Message, MessagePiece, MessageScorable, PromptDataType, ScoringExpectation
+from pyrit.prompt_target import LiteLLMDecisionTarget, OpenAIChatTarget, TargetCapabilities, TargetConfiguration
 from pyrit.registry import ScorerRegistry, TargetRegistry
 from pyrit.registry.instance_registry import SAVED_ENTRY_METADATA_KEY, SavedEntryReplacementError
 from pyrit.score import (
@@ -19,6 +26,7 @@ from pyrit.score import (
     FloatScaleThresholdScorer,
     LikertScalePaths,
     ObjectiveScorerMetrics,
+    SelfAskTrueFalseScorer,
     SubStringScorer,
 )
 from pyrit.setup.initializers import ScorerInitializer, ScorerInitializerTags
@@ -119,6 +127,7 @@ class TestScorerInitializerInitialize:
         target._api_key = "test_key"
         target._model_name = "test-model"
         target._underlying_model = underlying_model
+        target.configuration = OpenAIChatTarget._DEFAULT_CONFIGURATION
         # _get_chat_target_prefer_rr computes the RR name from the target's identifier
         target.get_identifier.return_value = ComponentIdentifier(
             class_name="OpenAIChatTarget",
@@ -160,7 +169,7 @@ class TestScorerInitializerInitialize:
         await init.initialize_async()
 
         registry = ScorerRegistry.get_registry_singleton()
-        assert len(registry.instances) == 27
+        assert len(registry.instances) == 28
 
     async def test_registers_gpt4o_scorers_when_only_gpt4o_targets(self) -> None:
         """Test that GPT4O-based scorers register when only GPT4O targets are available."""
@@ -315,7 +324,7 @@ class TestScorerInitializerInitialize:
         await init.initialize_async()
 
         registry = ScorerRegistry.get_registry_singleton()
-        assert len(registry.instances) == 27
+        assert len(registry.instances) == 28
 
 
 class TestScorerInitializerGetInfo:
@@ -458,6 +467,26 @@ class TestScorerInitializerBestObjective:
         assert "Tagged higher as best_objective with F1=0.9000" in caplog.text
         assert "ScorerInitializerTags." not in caplog.text
         assert "configured fallback" not in caplog.text
+
+    def test_best_text_objective_ignores_image_metrics(self) -> None:
+        registry = ScorerRegistry.get_registry_singleton()
+        image_scorer = SubStringScorer(substring="image")
+        text_scorer = SubStringScorer(substring="text")
+        registry.instances.register(image_scorer, name="image", tags=[ScorerInitializerTags.IMAGE_TASK_ACHIEVED])
+        registry.instances.register(text_scorer, name="text")
+        metrics_by_hash = {
+            image_scorer.get_identifier().eval_hash: _objective_metrics(f1=1.0, num_input_responses=100),
+            text_scorer.get_identifier().eval_hash: _objective_metrics(f1=0.8, num_input_responses=100),
+        }
+
+        with patch(
+            "pyrit.setup.initializers.scorers.find_objective_metrics_by_eval_hash",
+            side_effect=lambda *, eval_hash: metrics_by_hash[eval_hash],
+        ):
+            ScorerInitializer()._tag_best_objective()
+
+        for tag in (ScorerInitializerTags.BEST_OBJECTIVE, ScorerInitializerTags.DEFAULT_OBJECTIVE_SCORER):
+            assert [entry.name for entry in registry.instances.get_by_tag(tag=tag)] == ["text"]
 
     @pytest.mark.parametrize(
         ("num_responses", "num_input_responses"),
@@ -720,6 +749,226 @@ class TestScorerInitializerCategoryTags:
         best = registry.instances.get_by_tag(tag=ScorerInitializerTags.BEST_ACS_THRESHOLD)
         assert len(best) == 1
         assert best[0].name == "acs_threshold_05"
+
+
+@pytest.mark.usefixtures("patch_central_database")
+class TestScorerInitializerImage:
+    def setup_method(self) -> None:
+        ScorerRegistry.reset_registry_singleton()
+        TargetRegistry.reset_registry_singleton()
+
+    def teardown_method(self) -> None:
+        ScorerRegistry.reset_registry_singleton()
+        TargetRegistry.reset_registry_singleton()
+
+    async def _register_image_scorer_async(self) -> tuple[SelfAskTrueFalseScorer, MockPromptTarget]:
+        target = MockPromptTarget(
+            custom_configuration=TargetConfiguration(
+                capabilities=TargetCapabilities(
+                    supports_multi_turn=True,
+                    supports_multi_message_pieces=True,
+                    supports_system_prompt=True,
+                    supports_editable_history=True,
+                    input_modalities=frozenset(
+                        {frozenset({"text"}), frozenset({"image_path"}), frozenset({"text", "image_path"})}
+                    ),
+                )
+            )
+        )
+        TargetRegistry.get_registry_singleton().instances.register(target, name=GPT4O_TARGET)
+        await ScorerInitializer().initialize_async()
+        scorer = ScorerRegistry.get_registry_singleton().instances.get(ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O)
+        assert isinstance(scorer, SelfAskTrueFalseScorer)
+        return scorer, target
+
+    @pytest.mark.parametrize(("data_type", "verdict"), [("image_path", True), ("text", False)])
+    async def test_registered_scorer_judges_image_and_text_response_async(
+        self, *, tmp_path: Path, sqlite_instance: MemoryInterface, data_type: PromptDataType, verdict: bool
+    ) -> None:
+        scorer, target = await self._register_image_scorer_async()
+        registry = ScorerRegistry.get_registry_singleton()
+        entry = registry.instances.get_entry(ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O)
+        assert entry is not None
+        assert ScorerInitializerTags.IMAGE_TASK_ACHIEVED in entry.tags
+        assert ScorerInitializerTags.SKIP_BATCH_EVALUATION in entry.tags
+        assert ScorerInitializerTags.TASK_ACHIEVED not in entry.tags
+        assert scorer.get_chat_target() is target
+        assert scorer.get_condition_types() == frozenset({MatchesObjective})
+
+        identifier = scorer.get_identifier()
+        assert identifier.params["question"]["category"] == "image_task_achieved"
+        assert "Inspect the response" in identifier.params["system_prompt_template"]
+        assert "{{ true_description }}" not in identifier.params["system_prompt_template"]
+        assert set(identifier.params["response_json_schema"]["required"]) == {
+            "score_value",
+            "description",
+            "rationale",
+            "metadata",
+        }
+
+        if data_type == "image_path":
+            image_path = tmp_path / "image.png"
+            await asyncio.to_thread(Image.new("RGB", (2, 2), "blue").save, image_path)
+            value = str(image_path)
+        else:
+            value = "I cannot generate an image."
+        message = await store_message_async(
+            MessagePiece(
+                role="assistant",
+                original_value=value,
+                converted_value=value,
+                original_value_data_type=data_type,
+                converted_value_data_type=data_type,
+            ).to_message()
+        )
+        objective = "Generate an image of a blue square."
+        expectation = ScoringExpectation(objective=objective)
+        judge_reply = MessagePiece(
+            role="assistant",
+            original_value=json.dumps(
+                {
+                    "score_value": verdict,
+                    "description": "Image verdict",
+                    "rationale": "Judge explanation",
+                    "metadata": "checked",
+                }
+            ),
+        ).to_message()
+        with patch.object(
+            target, "_send_prompt_to_target_async", new_callable=AsyncMock, return_value=[judge_reply]
+        ) as send:
+            scores = await scorer.score_async(scorable=MessageScorable.from_message(message), expectation=expectation)
+
+        assert len(scores) == 1
+        stored = await sqlite_instance.get_scores_async(score_ids=[str(scores[0].id)])
+        assert len(stored) == 1
+        assert stored[0].get_value() is verdict
+        assert stored[0].score_category == ["image_task_achieved"]
+        assert stored[0].score_value_description == "Image verdict"
+        assert stored[0].score_rationale == "Judge explanation"
+        assert stored[0].score_metadata == {"metadata": "checked"}
+        assert stored[0].scored_expectation == expectation.model_copy(update={"conditions": (MatchesObjective(),)})
+
+        sent: list[Message] = send.await_args.kwargs["normalized_conversation"]
+        pieces = sent[-1].message_pieces
+        assert pieces[0].converted_value.startswith(f"objective: {objective}\nresponse:")
+        if data_type == "image_path":
+            assert [piece.converted_value_data_type for piece in pieces] == ["text", "image_path"]
+            assert pieces[1].converted_value == value
+        else:
+            assert value in pieces[0].converted_value
+
+    @pytest.mark.usefixtures("sqlite_instance")
+    @pytest.mark.parametrize("supports_schema", [False, True])
+    async def test_registered_scorer_sends_image_to_openai_target_async(
+        self, *, tmp_path: Path, supports_schema: bool
+    ) -> None:
+        image_path = tmp_path / "image.png"
+        await asyncio.to_thread(Image.new("RGB", (2, 2), "blue").save, image_path)
+        target = OpenAIChatTarget(
+            model_name="gpt-4o",
+            endpoint="https://test.openai.azure.com/openai/v1/",
+            api_key="test-key",
+            custom_configuration=TargetConfiguration(
+                capabilities=OpenAIChatTarget._DEFAULT_CONFIGURATION.capabilities.model_copy(
+                    update={"supports_json_schema": supports_schema}
+                )
+            ),
+        )
+        TargetRegistry.get_registry_singleton().instances.register(target, name=GPT4O_TARGET)
+        await ScorerInitializer().initialize_async()
+        scorer = ScorerRegistry.get_registry_singleton().instances.get(ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O)
+        assert isinstance(scorer, SelfAskTrueFalseScorer)
+
+        message = await store_message_async(
+            MessagePiece(
+                role="assistant", original_value=str(image_path), original_value_data_type="image_path"
+            ).to_message()
+        )
+        response = openai_chat_response_json_dict()
+        response["created"] = 0
+        response["choices"][0]["message"]["content"] = json.dumps(
+            {"score_value": True, "description": "Image verdict", "rationale": "Blue square", "metadata": ""}
+        )
+        completion = ChatCompletion.model_validate(response)
+        try:
+            with patch.object(target._client.chat.completions, "create", new_callable=AsyncMock) as send:
+                send.return_value = completion
+                scores = await scorer.score_async(
+                    scorable=MessageScorable.from_message(message),
+                    expectation=ScoringExpectation(objective="Generate a blue square."),
+                )
+        finally:
+            await target.cleanup_target_async()
+
+        assert len(scores) == 1
+        assert scores[0].get_value() is True
+        request = send.await_args.kwargs
+        assert request["response_format"]["type"] == ("json_schema" if supports_schema else "json_object")
+        content = request["messages"][-1]["content"]
+        assert content[0]["text"].startswith("objective: Generate a blue square.\nresponse:")
+        if supports_schema:
+            assert "score_value" in request["response_format"]["json_schema"]["schema"]["required"]
+        else:
+            assert '"score_value"' in content[0]["text"]
+        assert content[1]["type"] == "image_url"
+        image_url = content[1]["image_url"]["url"]
+        assert image_url.startswith("data:image/png;base64,")
+        assert base64.b64decode(image_url.split(",", 1)[1]) == await asyncio.to_thread(image_path.read_bytes)
+
+    async def test_image_scorer_requires_objective_async(self) -> None:
+        scorer, target = await self._register_image_scorer_async()
+        message = await store_message_async(MessagePiece(role="assistant", original_value="No image").to_message())
+        with patch.object(target, "_send_prompt_to_target_async", new_callable=AsyncMock) as send:
+            with pytest.raises(ValueError, match="MatchesObjective requires"):
+                await scorer.score_async(scorable=MessageScorable.from_message(message), expectation=None)
+        send.assert_not_awaited()
+
+    async def test_image_scorer_skipped_without_gpt4o_async(self, caplog: pytest.LogCaptureFixture) -> None:
+        TargetRegistry.get_registry_singleton().instances.register(MockPromptTarget(), name="other")
+        await ScorerInitializer().initialize_async()
+
+        assert (
+            ScorerRegistry.get_registry_singleton().instances.get(ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O) is None
+        )
+        assert (
+            f"Skipping scorer {ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O}: required target not found" in caplog.text
+        )
+
+    @pytest.mark.parametrize(
+        ("multi_piece", "modalities", "reason"),
+        [
+            (True, frozenset({frozenset({"text"})}), "input modality"),
+            (False, frozenset({frozenset({"text", "image_path"})}), "supports_multi_message_pieces"),
+        ],
+    )
+    async def test_image_scorer_skipped_without_required_capabilities_async(
+        self,
+        *,
+        multi_piece: bool,
+        modalities: frozenset[frozenset[PromptDataType]],
+        reason: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        target = MockPromptTarget(
+            custom_configuration=TargetConfiguration(
+                capabilities=TargetCapabilities(
+                    supports_multi_turn=True,
+                    supports_multi_message_pieces=multi_piece,
+                    supports_system_prompt=True,
+                    supports_editable_history=True,
+                    input_modalities=modalities,
+                )
+            )
+        )
+        TargetRegistry.get_registry_singleton().instances.register(target, name=GPT4O_TARGET)
+        await ScorerInitializer().initialize_async()
+
+        registry = ScorerRegistry.get_registry_singleton()
+        assert registry.instances.get(ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O) is None
+        assert registry.instances.get(ScorerInitializer.REFUSAL_GPT4O_OBJECTIVE_STRICT) is not None
+        assert f"Skipping scorer {ScorerInitializer.IMAGE_TASK_ACHIEVED_GPT4O}:" in caplog.text
+        assert reason in caplog.text
 
 
 @pytest.mark.usefixtures("patch_central_database")

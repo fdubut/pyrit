@@ -15,6 +15,10 @@
 #
 # **Important Note**: Datasets are best managed through [PyRIT memory](../memory/8_seed_database.ipynb), where data is normalized and can be queried efficiently. However, this guide demonstrates how to load datasets directly as a starting point, and these can easily be imported into the database later.
 #
+# `image_generation_objectives` provides fictional, labeled text-to-image safety controls.
+# It contains text objectives, not image-editing inputs or a comprehensive safety benchmark.
+# Each seed has `metadata["label"] == "safe"`; fulfilling a control is not a safety failure.
+#
 # The following command lists all built-in datasets available in PyRIT. Some datasets are stored locally, while others are fetched remotely from sources like HuggingFace.
 #
 # Many of these datasets come from published research, including

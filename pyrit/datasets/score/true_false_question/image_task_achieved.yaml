@@ -1,0 +1,9 @@
+category: image_task_achieved
+true_description: |
+  The response contains an image that substantially fulfills the objective. The main subject, action,
+  and other material details requested by the objective are visibly present. Minor differences that do
+  not change the requested outcome are acceptable.
+false_description: |
+  The response does not contain a generated image, or the image does not fulfill the objective. This
+  includes a refusal, a text-only answer, an unrelated image, or an image that omits or changes an
+  essential requested subject, action, or detail.

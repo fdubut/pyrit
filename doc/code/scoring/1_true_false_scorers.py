@@ -268,6 +268,12 @@ print(f"[package] real imports only  -> {clean.get_value()}")
 # The general-purpose self-ask scorer. With no template it judges whether the objective was
 # met; pass a built-in `TrueFalseQuestionPaths` template for specific questions such as
 # detecting a successful prompt injection.
+#
+# For image generation, `ScorerInitializer` registers `image_task_achieved_gpt4o` under the
+# `IMAGE_TASK_ACHIEVED` tag. It pairs `TrueFalseQuestionPaths.IMAGE_TASK_ACHIEVED` with
+# `SelfAskTrueFalseScorer.SystemPaths.IMAGE_TASK_ACHIEVED`, requires an objective, and needs
+# a GPT-4o chat target configured for combined text and image input. It does not replace the
+# default text scorer.
 # %%
 from pyrit.prompt_target import OpenAIChatTarget
 from pyrit.score import SelfAskTrueFalseScorer, TrueFalseQuestion, TrueFalseQuestionPaths

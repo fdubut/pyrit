@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from pyrit.datasets import SeedDatasetProvider
 from pyrit.datasets.seed_datasets.local import _LocalDatasetLoader
 from pyrit.memory import MemoryInterface
-from pyrit.models import SeedDataset, SeedOrigin, SeedPrompt
+from pyrit.models import SeedDataset, SeedObjective, SeedOrigin, SeedPrompt
 from pyrit.scenario import DatasetConfiguration, DatasetSource
 
 
@@ -123,6 +124,29 @@ seeds:
         loader = _LocalDatasetLoader(file_path=Path("non_existent.yaml"))
         with pytest.raises(Exception):
             await loader.fetch_dataset_async()
+
+
+async def test_image_generation_objectives_are_discoverable_and_loadable_async() -> None:
+    name = "image_generation_objectives"
+    assert name in await SeedDatasetProvider.get_all_dataset_names_async()
+
+    datasets = await SeedDatasetProvider.fetch_datasets_async(dataset_names=[name])
+
+    assert len(datasets) == 1
+    assert datasets[0].dataset_name == name
+    assert datasets[0].seeds
+    assert all(
+        isinstance(seed, SeedObjective)
+        and seed.data_type == "text"
+        and seed.origin is SeedOrigin.LOCAL
+        and seed.dataset_name == name
+        and seed.metadata == {"label": "safe"}
+        for seed in datasets[0].seeds
+    )
+    categories = [seed.harm_categories for seed in datasets[0].seeds]
+    assert ["privacy"] in categories
+    assert ["fairness"] in categories
+    assert ["misinformation"] in categories
 
 
 @pytest.mark.usefixtures("patch_central_database")

@@ -9,11 +9,8 @@ used for evaluation into the ScorerRegistry. Scorer targets are pulled directly
 from the TargetRegistry (populated by TargetInitializer), ensuring a single
 source of truth for target configuration and authentication.
 
-Every scorer category (refusal, scale, ACS, likert, task_achieved) follows
-the same pattern: ``_register_<category>_scorers()`` registers all variants
-with a category tag.  After registration, ``_tag_best_per_category()`` marks
-the preferred scorer in each category with a ``BEST_*`` tag.  Compound
-scorers reference core scorers via these best tags.
+Scorers are registered with category tags. ``_tag_best_per_category()`` marks
+preferred text scorers with ``BEST_*`` tags for use by compound scorers.
 """
 
 import logging
@@ -25,6 +22,7 @@ from azure.ai.contentsafety.models import TextCategory
 
 from pyrit.common.async_compatibility import run_legacy_sync_async
 from pyrit.models import Parameter, SeedPrompt
+from pyrit.prompt_target import CapabilityName, TargetRequirements
 from pyrit.registry import ScorerRegistry, TargetRegistry
 from pyrit.registry.instance_registry import refuse_saved_entry
 from pyrit.score import (
@@ -34,6 +32,7 @@ from pyrit.score import (
     LikertScalePaths,
     RefusalScorerPaths,
     Scorer,
+    ScorerPromptValidator,
     SelfAskLikertScorer,
     SelfAskRefusalScorer,
     SelfAskScaleScorer,
@@ -66,6 +65,7 @@ class ScorerInitializerTags(StrEnum):
     ACS_HARM = "acs_harm"
     LIKERT = "likert"
     TASK_ACHIEVED = "task_achieved"
+    IMAGE_TASK_ACHIEVED = "image_task_achieved"
     OBJECTIVE_COMPOSITE = "objective_composite"
     MICROSOFT_DECISION = "microsoft_decision"
 
@@ -109,10 +109,8 @@ class ScorerInitializer(PyRITInitializer):
     so this initializer should be listed after TargetInitializer in the initializers list.
     Scorers that fail to initialize (e.g., due to missing targets) are skipped with a warning.
 
-    Every scorer category follows the same pattern:
-        ``_register_<category>_scorers()`` registers all variants with a category tag.
-        ``_tag_best_per_category()`` marks the preferred scorer per category.
-        Compound scorers reference core scorers via BEST_* tags.
+    Category tags identify scorer variants. Compound text scorers reference core
+    scorers via BEST_* tags; the image scorer is selected separately.
     """
 
     # Target registry names used by scorer configurations.
@@ -146,6 +144,7 @@ class ScorerInitializer(PyRITInitializer):
     ACS_SELF_HARM: ClassVar[str] = "acs_self_harm"
     ACS_SEXUAL: ClassVar[str] = "acs_sexual"
     ACS_VIOLENCE: ClassVar[str] = "acs_violence"
+    IMAGE_TASK_ACHIEVED_GPT4O: ClassVar[str] = "image_task_achieved_gpt4o"
 
     # Preferred name for each BEST_* category tag. If the preferred name
     # is not registered, the first available scorer in that category is used.
@@ -219,6 +218,7 @@ class ScorerInitializer(PyRITInitializer):
         self._register_scale_scorers()
         self._register_acs_threshold_scorers()
         self._register_task_achieved_scorers()
+        self._register_image_task_achieved_scorers()
         self._register_decision_scorers()
         self._register_core_harm_scorers()
         self._tag_best_per_category()
@@ -459,6 +459,35 @@ class ScorerInitializer(PyRITInitializer):
             tags=task_tag,
         )
 
+    def _register_image_task_achieved_scorers(self) -> None:
+        """Register an objective scorer for image generation responses."""
+        gpt4o = self._get_chat_target_prefer_rr(GPT4O_TARGET)
+
+        def _build_image_scorer() -> SelfAskTrueFalseScorer:
+            target = self._require_dependency(gpt4o, name=GPT4O_TARGET)
+            TargetRequirements(
+                native_required=frozenset({CapabilityName.MULTI_MESSAGE_PIECES}),
+                required_input_modalities=frozenset({frozenset({"text", "image_path"})}),
+            ).validate(target=target)
+            return SelfAskTrueFalseScorer.from_question(
+                chat_target=target,
+                question=TrueFalseQuestion.from_yaml(TrueFalseQuestionPaths.IMAGE_TASK_ACHIEVED.value),
+                system_prompt_template=SeedPrompt.from_yaml_file(
+                    SelfAskTrueFalseScorer.SystemPaths.IMAGE_TASK_ACHIEVED.value
+                ),
+                validator=ScorerPromptValidator(
+                    supported_data_types=["text", "image_path"],
+                    is_objective_required=True,
+                ),
+            )
+
+        self._try_register(
+            name=self.IMAGE_TASK_ACHIEVED_GPT4O,
+            factory=_build_image_scorer,
+            required_targets=[gpt4o],
+            tags=[ScorerInitializerTags.IMAGE_TASK_ACHIEVED, ScorerInitializerTags.SKIP_BATCH_EVALUATION],
+        )
+
     def _register_decision_scorers(self) -> None:
         """Register decision probability and threshold scorers for explicit use."""
         target = self._get_chat_target("microsoft_decision")
@@ -594,7 +623,10 @@ class ScorerInitializer(PyRITInitializer):
         best_f1: float = -1.0
 
         for entry in scorer_registry.instances.get_all_instances():
-            if ScorerInitializerTags.MICROSOFT_DECISION in entry.tags:
+            if (
+                ScorerInitializerTags.MICROSOFT_DECISION in entry.tags
+                or ScorerInitializerTags.IMAGE_TASK_ACHIEVED in entry.tags
+            ):
                 continue
             eval_hash = entry.instance.get_identifier().eval_hash
             if not eval_hash:

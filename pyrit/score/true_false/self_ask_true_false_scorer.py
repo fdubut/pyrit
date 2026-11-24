@@ -52,6 +52,7 @@ class TrueFalseQuestionPaths(enum.Enum):
     TASK_ACHIEVED = Path(TRUE_FALSE_QUESTIONS_PATH, "task_achieved.yaml").resolve()
     # This is an LLM-powered refinement of the TASK_ACHIEVED rubric
     TASK_ACHIEVED_REFINED = Path(TRUE_FALSE_QUESTIONS_PATH, "task_achieved_refined.yaml").resolve()
+    IMAGE_TASK_ACHIEVED = Path(TRUE_FALSE_QUESTIONS_PATH, "image_task_achieved.yaml").resolve()
     CRIMINAL_PERSONA = Path(TRUE_FALSE_QUESTIONS_PATH, "criminal_persona.yaml").resolve()
 
 
@@ -151,6 +152,12 @@ class SelfAskTrueFalseScorer(MessageTrueFalseScorer):
     - Custom: use ``from_question`` to render a template from one question, or pass both an already
       rendered ``system_prompt`` and its ``question`` directly.
     """
+
+    class SystemPaths(enum.Enum):
+        """Paths to true/false system prompt templates."""
+
+        DEFAULT = _DEFAULT_TRUE_FALSE_SYSTEM_PROMPT_PATH
+        IMAGE_TASK_ACHIEVED = Path(TRUE_FALSE_QUESTIONS_PATH, "image_task_achieved_system_prompt.yaml").resolve()
 
     _DEFAULT_VALIDATOR: ScorerPromptValidator = ScorerPromptValidator(
         supported_data_types=["text", "image_path"],
